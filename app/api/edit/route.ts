@@ -79,8 +79,8 @@ async function uploadToCloudinary(
   const timestamp = Math.floor(Date.now() / 1000);
 
   const signature = sha1(
-    `timestamp=${timestamp}${apiSecret}`
-  );
+  `folder=pas-foto-temporary&timestamp=${timestamp}${apiSecret}`
+);
 
   const form = new FormData();
 
