@@ -1,11 +1,6 @@
 
 import { NextResponse } from 'next/server';
-import {
-  S3Client,
-  PutObjectCommand,
-  DeleteObjectCommand
-} from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { createHash } from 'crypto';
 
 export const runtime = 'nodejs';
 export const maxDuration = 120;
@@ -26,16 +21,8 @@ const outfits = [
   'blazer formal gelap'
 ];
 
-function getS3Client() {
-  const accountId = process.env.R2_ACCOUNT_ID!;
-  return new S3Client({
-    region: 'auto',
-    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
-    credentials: {
-      accessKeyId: process.env.R2_ACCESS_KEY_ID!,
-      secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!
-    }
-  });
+function sha1(value: string) {
+  return createHash('sha1').update(value).digest('hex');
 }
 
 function makePrompt(background: string, outfit: string) {
@@ -51,14 +38,13 @@ professional Indonesian identity passport photograph.
 
 IDENTITY PRESERVATION IS THE HIGHEST PRIORITY.
 
-Preserve the exact recognizable identity of the person in
-the reference image:
+Preserve the exact recognizable identity of the person:
 - Same face shape and facial proportions.
 - Same eyes, eyebrows, nose and mouth.
 - Same skin tone and natural facial details.
 - Same apparent age and hairstyle.
 - Do not replace the person with a different face.
-- Do not beautify, reshape or artificially modify the face.
+- Do not beautify or reshape the face.
 
 CLOTHING:
 Change the clothing to: ${outfit}.
@@ -84,33 +70,109 @@ The final result must look like a genuine studio passport photograph.
   `.trim();
 }
 
+async function uploadToCloudinary(
+  photo: File,
+  cloudName: string,
+  apiKey: string,
+  apiSecret: string
+) {
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const signature = sha1(
+    `timestamp=${timestamp}${apiSecret}`
+  );
+
+  const form = new FormData();
+
+  form.append(
+    'file',
+    new Blob([await photo.arrayBuffer()], {
+      type: photo.type
+    }),
+    photo.name || 'passport-photo'
+  );
+
+  form.append('api_key', apiKey);
+  form.append('timestamp', String(timestamp));
+  form.append('signature', signature);
+  form.append('folder', 'pas-foto-temporary');
+
+  const response = await fetch(
+    `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+    {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(30000)
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok || !data.secure_url || !data.public_id) {
+    throw new Error(
+      data?.error?.message || 'Gagal mengunggah foto ke Cloudinary.'
+    );
+  }
+
+  return {
+    url: data.secure_url as string,
+    publicId: data.public_id as string
+  };
+}
+
+async function deleteFromCloudinary(
+  publicId: string,
+  cloudName: string,
+  apiKey: string,
+  apiSecret: string
+) {
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const signature = sha1(
+    `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`
+  );
+
+  const form = new FormData();
+
+  form.append('public_id', publicId);
+  form.append('api_key', apiKey);
+  form.append('timestamp', String(timestamp));
+  form.append('signature', signature);
+
+  const response = await fetch(
+    `https://api.cloudinary.com/v1_1/${cloudName}/image/destroy`,
+    {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(15000)
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok || data.result !== 'ok') {
+    throw new Error('Cloudinary belum berhasil menghapus foto sementara.');
+  }
+}
+
 export async function POST(request: Request) {
-  let s3: S3Client | null = null;
-  let objectKey = '';
+  let uploadedPublicId = '';
+
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+  const apiKey = process.env.CLOUDINARY_API_KEY;
+  const apiSecret = process.env.CLOUDINARY_API_SECRET;
+  const helipodKey = process.env.HELIPOD_API_KEY;
 
   try {
-    const helipodKey = process.env.HELIPOD_API_KEY;
-
-    const required = [
-      'R2_ACCOUNT_ID',
-      'R2_ACCESS_KEY_ID',
-      'R2_SECRET_ACCESS_KEY',
-      'R2_BUCKET_NAME'
-    ];
+    if (!cloudName || !apiKey || !apiSecret) {
+      return NextResponse.json({
+        error: 'Konfigurasi Cloudinary belum lengkap di Netlify.'
+      }, { status: 503 });
+    }
 
     if (!helipodKey) {
       return NextResponse.json({
         error: 'HELIPOD_API_KEY belum diatur di Netlify.'
-      }, { status: 503 });
-    }
-
-    const missing = required.filter(
-      name => !process.env[name]
-    );
-
-    if (missing.length) {
-      return NextResponse.json({
-        error: `Konfigurasi Cloudflare R2 belum lengkap: ${missing.join(', ')}`
       }, { status: 503 });
     }
 
@@ -150,35 +212,17 @@ export async function POST(request: Request) {
       }, { status: 400 });
     }
 
-    // 1. Upload foto sementara ke Cloudflare R2.
-    s3 = getS3Client();
-
-    const extension: Record<string, string> = {
-      'image/jpeg': 'jpg',
-      'image/png': 'png',
-      'image/webp': 'webp'
-    };
-
-    objectKey = `temporary/${crypto.randomUUID()}.${extension[photo.type]}`;
-
-    await s3.send(new PutObjectCommand({
-      Bucket: process.env.R2_BUCKET_NAME!,
-      Key: objectKey,
-      Body: Buffer.from(await photo.arrayBuffer()),
-      ContentType: photo.type
-    }));
-
-    // 2. Buat URL privat sementara untuk Helipod.
-    const referenceUrl = await getSignedUrl(
-      s3,
-      new (await import('@aws-sdk/client-s3')).GetObjectCommand({
-        Bucket: process.env.R2_BUCKET_NAME!,
-        Key: objectKey
-      }),
-      { expiresIn: 900 }
+    // 1. Upload foto sementara ke Cloudinary.
+    const uploaded = await uploadToCloudinary(
+      photo,
+      cloudName,
+      apiKey,
+      apiSecret
     );
 
-    // 3. Kirim foto referensi ke Seedream melalui Helipod.
+    uploadedPublicId = uploaded.publicId;
+
+    // 2. Kirim URL foto ke Helipod Seedream.
     const upstream = await fetch(HELIPOD_URL, {
       method: 'POST',
       headers: {
@@ -188,36 +232,31 @@ export async function POST(request: Request) {
       body: JSON.stringify({
         model: MODEL,
         prompt: makePrompt(background, outfit),
-        images: [referenceUrl],
+        images: [uploaded.url],
         size: '2048x2048',
         n: 1,
         response_format: 'url'
       }),
-      signal: AbortSignal.timeout(105_000)
+      signal: AbortSignal.timeout(105000)
     });
 
     let data = await upstream.json();
 
     if (!upstream.ok && upstream.status !== 202) {
-      const message =
+      throw new Error(
         data?.error?.message ||
         data?.message ||
-        'Helipod gagal memproses foto.';
-
-      return NextResponse.json({
-        error: message
-      }, { status: upstream.status === 429 ? 429 : 502 });
+        'Helipod gagal memproses foto.'
+      );
     }
 
-    // 4. Jika proses masih berjalan, periksa statusnya.
+    // 3. Periksa status jika proses masih berjalan.
     if (upstream.status === 202 || data?.status === 'processing') {
       if (!data?.id) {
-        return NextResponse.json({
-          error: 'ID pemrosesan AI tidak ditemukan.'
-        }, { status: 502 });
+        throw new Error('ID pemrosesan AI tidak ditemukan.');
       }
 
-      const deadline = Date.now() + 90_000;
+      const deadline = Date.now() + 85000;
 
       while (Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 3000));
@@ -246,21 +285,23 @@ export async function POST(request: Request) {
           );
         }
       }
+
+      if (data.status !== 'succeeded') {
+        throw new Error('Waktu pemrosesan AI habis. Silakan coba lagi.');
+      }
     }
 
-    // 5. Ambil gambar hasil dari Helipod.
     if (data?.status === 'failed') {
       throw new Error(
         data?.error?.message || 'AI gagal menghasilkan foto.'
       );
     }
 
+    // 4. Ambil gambar hasil AI.
     const generated = data?.data?.[0];
 
     if (!generated) {
-      return NextResponse.json({
-        error: 'AI tidak mengembalikan hasil gambar.'
-      }, { status: 502 });
+      throw new Error('AI tidak mengembalikan hasil gambar.');
     }
 
     let imageBuffer: Buffer;
@@ -279,18 +320,26 @@ export async function POST(request: Request) {
         imageResponse.headers.get('content-type')?.split(';')[0] ||
         'image/png';
 
-      imageBuffer = Buffer.from(await imageResponse.arrayBuffer());
+      imageBuffer = Buffer.from(
+        await imageResponse.arrayBuffer()
+      );
     } else if (generated.b64_json) {
-      imageBuffer = Buffer.from(generated.b64_json, 'base64');
+      imageBuffer = Buffer.from(
+        generated.b64_json,
+        'base64'
+      );
     } else {
       throw new Error('Format hasil gambar AI tidak dikenali.');
     }
 
-    if (!imageBuffer.length || imageBuffer.length > 15 * 1024 * 1024) {
+    if (
+      !imageBuffer.length ||
+      imageBuffer.length > 15 * 1024 * 1024
+    ) {
       throw new Error('Ukuran hasil gambar tidak valid.');
     }
 
-    // 6. Kirim hasil ke website.
+    // 5. Kembalikan hasil foto ke website.
     return NextResponse.json({
       image: imageBuffer.toString('base64'),
       mimeType
@@ -308,7 +357,7 @@ export async function POST(request: Request) {
         ? 'Pemrosesan terlalu lama. Silakan coba lagi.'
         : error instanceof Error
           ? error.message
-          : 'Terjadi kesalahan server saat memproses foto.';
+          : 'Terjadi kesalahan server.';
 
     return NextResponse.json({
       error: message
@@ -320,15 +369,25 @@ export async function POST(request: Request) {
     });
 
   } finally {
-    // 7. Hapus foto asli dari penyimpanan sementara.
-    if (s3 && objectKey) {
+    // 6. Hapus foto asli dari Cloudinary.
+    if (
+      uploadedPublicId &&
+      cloudName &&
+      apiKey &&
+      apiSecret
+    ) {
       try {
-        await s3.send(new DeleteObjectCommand({
-          Bucket: process.env.R2_BUCKET_NAME!,
-          Key: objectKey
-        }));
+        await deleteFromCloudinary(
+          uploadedPublicId,
+          cloudName,
+          apiKey,
+          apiSecret
+        );
       } catch (cleanupError) {
-        console.error('Gagal menghapus foto sementara:', cleanupError);
+        console.error(
+          'Gagal menghapus foto sementara:',
+          cleanupError
+        );
       }
     }
   }
